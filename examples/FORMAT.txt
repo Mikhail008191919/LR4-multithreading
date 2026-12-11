@@ -1,0 +1,3 @@
+dates.txt: first line is count N (0..5000000), followed by N lines DAY MONTH YEAR.
+Each field must be an integer. Calendar-invalid dates remain in the data and are reported.
+banker.txt: processes resources; available; maximum matrix; allocation matrix; request count; requests.
