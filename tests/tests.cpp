@@ -26,6 +26,49 @@ BankState standardBank() {
 bool same(const BankState& a, const BankState& b) {
     return a.available == b.available && a.maximum == b.maximum && a.allocation == b.allocation;
 }
+template<class Primitive> void testLock(Primitive& primitive) {
+    int total = 0;
+    {
+        std::vector<std::jthread> workers;
+        for (int id = 0; id < 4; ++id) {
+            workers.emplace_back([&] {
+                for (int i = 0; i < 1000; ++i) {
+                    std::lock_guard guard(primitive);
+                    ++total;
+                }
+            });
+        }
+    }
+    check(total == 4000, "direct primitive mutual exclusion");
+}
+void testPrimitives() {
+    Mutex mutex; testLock(mutex);
+    Semaphore semaphore; testLock(semaphore);
+    SpinLock spinlock; testLock(spinlock);
+    SpinWait spinwait; testLock(spinwait);
+    Monitor monitor; testLock(monitor);
+
+    Semaphore two(2);
+    two.acquire();
+    two.acquire();
+    two.release();
+    two.release();
+    check(true, "semaphore accepts two permits");
+    rejects([] { Semaphore invalid(-1); }, "reject negative permits");
+    rejects([] { Barrier invalid(0); }, "reject zero participants");
+
+    int phases = 0;
+    Barrier barrier(4, [&] { ++phases; });
+    {
+        std::vector<std::jthread> workers;
+        for (int id = 0; id < 4; ++id) {
+            workers.emplace_back([&] {
+                for (int i = 0; i < 100; ++i) barrier.arrive_and_wait();
+            });
+        }
+    }
+    check(phases == 100, "barrier reusable phases");
+}
 void testSync() {
     for (int mode = 0; mode < 6; ++mode) {
         check(modeNumber(modeName(mode)) == mode, "mode name round trip");
@@ -40,7 +83,7 @@ void testSync() {
     rejects([] { syncWorkload(0, 65, 1); }, "reject too many threads");
     rejects([] { syncWorkload(0, 1, 0); }, "reject zero iterations");
     rejects([] { modeNumber("unknown"); }, "reject unknown mode");
-    rejects([] { SyncGate gate(2); }, "barrier cannot be used as a lock");
+    testPrimitives();
     check(lab4_sync_workload(7, 2, 3) == -1, "C ABI catches errors");
 }
 void testDates() {

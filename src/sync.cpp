@@ -1,5 +1,4 @@
 #include "sync.h"
-#include <barrier>
 #include <chrono>
 #include <iomanip>
 #include <iostream>
@@ -8,6 +7,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <type_traits>
 
 namespace {
 void validate(int mode, int threads, int iterations) {
@@ -18,37 +18,45 @@ void validate(int mode, int threads, int iterations) {
 std::uint64_t valueAt(int thread, int step) {
     return 33 + (static_cast<std::uint64_t>(thread) * 17 + step) % 94;
 }
+// Each mode creates only its own primitive.
+template<class Action>
+void withPrimitive(int mode, int threads, Action action,
+                   std::function<void()> completion = {}) {
+    switch (mode) {
+        case 0: { Mutex primitive; action(primitive); break; }
+        case 1: { Semaphore primitive; action(primitive); break; }
+        case 2: { Barrier primitive(threads, completion); action(primitive); break; }
+        case 3: { SpinLock primitive; action(primitive); break; }
+        case 4: { SpinWait primitive; action(primitive); break; }
+        case 5: { Monitor primitive; action(primitive); break; }
+    }
 }
-SyncGate::SyncGate(int mode) : mode_(mode) {
-    if (mode < 0 || mode > 5 || mode == 2)
-        throw std::invalid_argument("a barrier is not a mutual-exclusion lock");
-}
-void SyncGate::lock() {
-    if (mode_ == 0) mutex_.lock();
-    else if (mode_ == 1) semaphore_.acquire();
-    else if (mode_ == 3) {
-        while (flag_.test_and_set(std::memory_order_acquire)) {}
-    } else if (mode_ == 4) {
-        unsigned int attempts = 0;
-        while (occupied_.exchange(true, std::memory_order_acquire)) {
-            if (++attempts < 32) std::this_thread::yield();
-            else std::this_thread::sleep_for(std::chrono::microseconds(1));
+
+// Release all workers even if thread creation fails.
+template<class Action, class OnStart>
+void runWorkers(int threads, Action action, OnStart onStart) {
+    std::latch ready(threads), start(1);
+    bool cancelled = false;
+    std::vector<std::jthread> workers;
+    workers.reserve(threads);
+    try {
+        for (int id = 0; id < threads; ++id) {
+            workers.emplace_back([&, id] {
+                ready.count_down();
+                start.wait();
+                if (!cancelled) action(id);
+            });
         }
-    } else {
-        std::unique_lock<std::mutex> lock(mutex_);
-        condition_.wait(lock, [&] { return !busy_; });
-        busy_ = true;
+    } catch (...) {
+        cancelled = true;
+        start.count_down();
+        throw;
     }
+    ready.wait();
+    start.count_down();
+    onStart();
+    for (auto& worker : workers) worker.join();
 }
-void SyncGate::unlock() {
-    if (mode_ == 0) mutex_.unlock();
-    else if (mode_ == 1) semaphore_.release();
-    else if (mode_ == 3) flag_.clear(std::memory_order_release);
-    else if (mode_ == 4) occupied_.store(false, std::memory_order_release);
-    else {
-        { std::lock_guard<std::mutex> lock(mutex_); busy_ = false; }
-        condition_.notify_one();
-    }
 }
 const char* modeName(int mode) {
     static const char* names[] = {"mutex", "semaphore", "barrier", "spinlock", "spinwait", "monitor"};
@@ -62,39 +70,24 @@ int modeNumber(const std::string& name) {
 std::uint64_t syncWorkload(int mode, int threads, int iterations) {
     validate(mode, threads, iterations);
     std::uint64_t total = 0;
-    SyncGate gate(mode == 2 ? 0 : mode);
     std::vector<std::uint64_t> slots(threads);
     auto collect = [&]() noexcept {
         for (auto value : slots) total += value;
     };
-    std::barrier phases(threads, collect);
-    std::latch ready(threads), start(1);
-    std::vector<std::jthread> workers;
-    workers.reserve(threads);
-    try {
-        for (int id = 0; id < threads; ++id) {
-            workers.emplace_back([&, id] {
-                ready.count_down(); start.wait();
-                for (int step = 0; step < iterations; ++step) {
-                    const auto value = valueAt(id, step);
-                    if (mode == 2) {
-                        slots[id] = value;
-                        phases.arrive_and_wait();
-                    } else {
-                        std::lock_guard<SyncGate> lock(gate);
-                        total += value;
-                    }
+    withPrimitive(mode, threads, [&](auto& primitive) {
+        runWorkers(threads, [&](int id) {
+            for (int step = 0; step < iterations; ++step) {
+                const auto value = valueAt(id, step);
+                if constexpr (std::is_same_v<std::decay_t<decltype(primitive)>, Barrier>) {
+                    slots[id] = value;
+                    primitive.arrive_and_wait();
+                } else {
+                    std::lock_guard guard(primitive);
+                    total += value;
                 }
-            });
-        }
-    } catch (...) {
-        const int missing = threads - static_cast<int>(workers.size());
-        for (int i = 0; i < missing; ++i) phases.arrive_and_drop();
-        start.count_down();
-        throw;
-    }
-    ready.wait(); start.count_down();
-    for (auto& worker : workers) worker.join();
+            }
+        }, [] {});
+    }, collect);
     return total;
 }
 extern "C" long long lab4_sync_workload(int mode, int threads, int iterations) {
@@ -111,35 +104,12 @@ void runRace(int mode, int threads, int length) {
     std::vector<std::atomic<int>> position(threads);
     for (auto& item : position) item.store(0);
     std::atomic<int> winner{-1}, completed{0};
-    std::latch ready(threads), start(1);
-    std::barrier phases(threads);
-    SyncGate gate(mode == 2 ? 0 : mode);
     auto advance = [&](int id, int step) {
         position[id].store(step + 1);
         if (step + 1 == length) {
             int unset = -1; winner.compare_exchange_strong(unset, id);
         }
     };
-    std::vector<std::jthread> workers;
-    workers.reserve(threads);
-    try {
-        for (int id = 0; id < threads; ++id) workers.emplace_back([&, id] {
-            std::mt19937 generator(42 + id);
-            std::uniform_int_distribution<int> delay(10, 35);
-            ready.count_down(); start.wait();
-            for (int step = 0; step < length; ++step) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(delay(generator)));
-                if (mode == 2) { advance(id, step); phases.arrive_and_wait(); }
-                else { std::lock_guard<SyncGate> lock(gate); advance(id, step); }
-            }
-            ++completed;
-        });
-    } catch (...) {
-        for (int i = static_cast<int>(workers.size()); i < threads; ++i) phases.arrive_and_drop();
-        start.count_down(); throw;
-    }
-    ready.wait(); start.count_down();
-    std::cout << "\033[2J\033[H";
     auto show = [&] {
         std::cout << "\033[HASCII race: " << modeName(mode) << "  threads=" << threads << '\n';
         for (int id = 0; id < threads; ++id) {
@@ -149,8 +119,29 @@ void runRace(int mode, int threads, int length) {
         }
         std::cout.flush();
     };
-    while (completed.load() != threads) { show(); std::this_thread::sleep_for(std::chrono::milliseconds(40)); }
-    for (auto& worker : workers) worker.join();
+    withPrimitive(mode, threads, [&](auto& primitive) {
+        runWorkers(threads, [&](int id) {
+            std::mt19937 generator(42 + id);
+            std::uniform_int_distribution<int> delay(10, 35);
+            for (int step = 0; step < length; ++step) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay(generator)));
+                if constexpr (std::is_same_v<std::decay_t<decltype(primitive)>, Barrier>) {
+                    advance(id, step);
+                    primitive.arrive_and_wait();
+                } else {
+                    std::lock_guard guard(primitive);
+                    advance(id, step);
+                }
+            }
+            ++completed;
+        }, [&] {
+            std::cout << "\033[2J\033[H";
+            while (completed.load() != threads) {
+                show();
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            }
+        });
+    });
     show(); std::cout << "Winner: thread " << winner.load() + 1 << "\nAll threads joined\n";
 }
 void compareSync(int threads, int iterations, int repeats) {

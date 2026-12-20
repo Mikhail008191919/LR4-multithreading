@@ -3,7 +3,7 @@ CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread
 CPPFLAGS += -Iinclude
 ASAN_OPTIONS ?= detect_leaks=1
 CORE = src/sync.cpp src/dates.cpp src/banker.cpp
-HEADERS = $(wildcard include/*.h)
+HEADERS = $(wildcard include/*.h include/primitives/*.h)
 
 .PHONY: all test demo sanitize clean dotnet-build stopwatch benchmark dotnet-test
 all: build/lab4 build/liblab4sync.so
@@ -14,7 +14,7 @@ build:
 build/lab4: $(CORE) src/main.cpp $(HEADERS) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(CORE) src/main.cpp -o $@
 
-build/liblab4sync.so: src/sync.cpp include/sync.h | build
+build/liblab4sync.so: src/sync.cpp $(HEADERS) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fPIC -shared src/sync.cpp -o $@
 
 build/tests: $(CORE) tests/tests.cpp $(HEADERS) | build
